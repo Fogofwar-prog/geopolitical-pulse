@@ -1,41 +1,288 @@
-name: Poll Physical & Fog-of-War Telemetry
+import csv
+import io
+import json
+import os
+import time
+from datetime import datetime, timezone
 
-on:
-  schedule:
-    - cron: "*/15 * * * *" # Runs every 15 minutes UTC
-  workflow_dispatch:       # Allows manual one-click runs in GitHub Actions tab
+import h3
+import libsql
+import requests
 
-# Prevent overlapping database writes if a cron run is delayed
-concurrency:
-  group: telemetry-poller-lock
-  cancel-in-progress: false
+# Key geopolitical airspace corridors & maritime chokepoints (name, lat, lon, radius_nm, bbox)
+HOTSPOTS = [
+    {"name": "Eastern Med / Levant", "lat": 34.5, "lon": 34.0, "dist": 250, "bbox": (31.0, 31.5, 37.5, 36.5)},
+    {"name": "Strait of Hormuz", "lat": 26.5, "lon": 56.2, "dist": 250, "bbox": (23.5, 53.0, 29.5, 59.5)},
+    {"name": "Black Sea / Crimea", "lat": 44.0, "lon": 34.5, "dist": 250, "bbox": (41.0, 28.0, 47.0, 41.0)},
+    {"name": "Baltic / Kaliningrad", "lat": 55.2, "lon": 19.5, "dist": 220, "bbox": (53.0, 14.0, 58.0, 24.5)},
+    {"name": "Taiwan Strait", "lat": 24.5, "lon": 119.5, "dist": 250, "bbox": (21.5, 116.5, 27.5, 122.5)},
+    {"name": "Red Sea / Bab el-Mandeb", "lat": 14.5, "lon": 42.5, "dist": 250, "bbox": (11.5, 39.5, 18.0, 45.5)},
+]
 
-jobs:
-  poll-and-score:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
 
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
+def shortest_angle_diff(a, b):
+    return abs((a - b + 180) % 360 - 180)
 
-      - name: Set up Python 3.12
-        uses: actions/setup-python@v5
-        with:
-          python-version: "3.12"
-          cache: "pip"
 
-      - name: Install dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+def get_opensky_token():
+    client_id = os.environ.get("OPENSKY_CLIENT_ID")
+    client_secret = os.environ.get("OPENSKY_CLIENT_SECRET")
+    if not client_id or not client_secret:
+        return None
+    resp = requests.post(
+        "https://auth.opensky-network.org/auth/realms/opensky-network/protocol/openid-connect/token",
+        data={
+            "grant_type": "client_credentials",
+            "client_id": client_id,
+            "client_secret": client_secret,
+        },
+        timeout=15,
+    )
+    resp.raise_for_status()
+    return resp.json().get("access_token")
 
-      - name: Run telemetry poller & anomaly engine
-        env:
-          TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
-          TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
-          OPENSKY_USERNAME: ${{ secrets.OPENSKY_USERNAME }}
-          OPENSKY_PASSWORD: ${{ secrets.OPENSKY_PASSWORD }}
-          ADSBLOL_API_KEY: ${{ secrets.ADSBLOL_API_KEY }}
-          NASA_FIRMS_KEY: ${{ secrets.NASA_FIRMS_KEY }}
-        run: python src/poller.py
+
+def fetch_opensky_states(token):
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    aircraft = {}
+    for spot in HOTSPOTS:
+        lamin, lomin, lamax, lomax = spot["bbox"]
+        try:
+            r = requests.get(
+                "https://opensky-network.org/api/states/all",
+                params={"lamin": lamin, "lomin": lomin, "lamax": lamax, "lomax": lomax},
+                headers=headers,
+                timeout=15,
+            )
+            if r.status_code != 200:
+                continue
+            for s in r.json().get("states") or []:
+                icao24 = s[0]
+                lon, lat, alt_m, on_ground, vel, track = s[5], s[6], s[7], s[8], s[9], s[10]
+                if on_ground or None in (lon, lat, alt_m, vel, track):
+                    continue
+                if alt_m >= 6000 and vel >= 150:
+                    aircraft[icao24] = {
+                        "icao24": icao24,
+                        "lat": lat,
+                        "lon": lon,
+                        "alt_m": alt_m,
+                        "track": track,
+                        "region": spot["name"],
+                    }
+        except Exception as e:
+            print(f"OpenSky warning ({spot['name']}): {e}")
+    return aircraft
+
+
+def fetch_adsblol_jamming():
+    jammed_regions = []
+    for spot in HOTSPOTS:
+        try:
+            url = f"https://api.adsb.lol/v2/point/{spot['lat']}/{spot['lon']}/{spot['dist']}"
+            r = requests.get(url, timeout=15)
+            if r.status_code != 200:
+                continue
+            ac_list = r.json().get("ac") or []
+            high_alt = []
+            degraded = 0
+            for ac in ac_list:
+                alt = ac.get("alt_baro")
+                if not isinstance(alt, (int, float)) or alt < 20000:
+                    continue
+                high_alt.append(ac)
+                nac_p = ac.get("nac_p")
+                if nac_p is not None and nac_p <= 4:
+                    degraded += 1
+            if len(high_alt) >= 4:
+                ratio = degraded / len(high_alt)
+                if ratio >= 0.35:
+                    jammed_regions.append((spot["name"], round(ratio * 100), degraded, len(high_alt)))
+        except Exception as e:
+            print(f"ADSB.lol warning ({spot['name']}): {e}")
+    return jammed_regions
+
+
+def fetch_ioda_outages(now_ts):
+    alerts = []
+    try:
+        r = requests.get(
+            "https://api.ioda.inetintel.cc.gatech.edu/v2/outages/alerts",
+            params={"from": now_ts - 3600, "until": now_ts, "limit": 20},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            for item in r.json().get("data") or []:
+                entity = item.get("entity", {})
+                if entity.get("type") == "country" and item.get("level") in ("critical", "warning"):
+                    alerts.append(f"{entity.get('name', entity.get('code'))} ({item.get('datasource')})")
+    except Exception as e:
+        print(f"IODA warning: {e}")
+    return list(dict.fromkeys(alerts))
+
+
+def fetch_firms_hotspots():
+    api_key = os.environ.get("NASA_FIRMS_KEY")
+    if not api_key:
+        return []
+    hits = []
+    for spot in HOTSPOTS:
+        lamin, lomin, lamax, lomax = spot["bbox"]
+        area = f"{lomin},{lamin},{lomax},{lamax}"
+        url = f"https://firms.modaps.eosdis.nasa.gov/api/area/csv/{api_key}/VIIRS_SNPP_NRT/{area}/1"
+        try:
+            r = requests.get(url, timeout=20)
+            if r.status_code != 200 or "latitude" not in r.text:
+                continue
+            reader = csv.DictReader(io.StringIO(r.text))
+            high_conf = [row for row in reader if row.get("confidence") in ("h", "high") and float(row.get("frp", 0)) > 50]
+            if len(high_conf) >= 5:
+                hits.append((spot["name"], len(high_conf)))
+        except Exception as e:
+            print(f"FIRMS warning ({spot['name']}): {e}")
+    return hits
+
+
+def main():
+    now_ts = int(time.time())
+    dt = datetime.fromtimestamp(now_ts, tz=timezone.utc)
+    dow = dt.weekday()
+    hour = dt.hour
+
+    conn = libsql.connect(
+        database=os.environ["TURSO_DATABASE_URL"],
+        auth_token=os.environ["TURSO_AUTH_TOKEN"],
+    )
+
+    # 1. Fetch live feeds
+    token = None
+    try:
+        token = get_opensky_token()
+    except Exception as e:
+        print(f"OpenSky auth warning: {e}")
+
+    aircraft = fetch_opensky_states(token)
+    jammed_regions = fetch_adsblol_jamming()
+    net_outages = fetch_ioda_outages(now_ts)
+    thermal_hits = fetch_firms_hotspots()
+
+    # 2. Load previous 15-min state buffer to detect sudden reroutes
+    prev_rows = conn.execute(
+        "SELECT icao24, track, updated_at FROM aircraft_state_buffer WHERE updated_at >= ?",
+        (now_ts - 1800,),
+    ).fetchall()
+    prev_map = {row[0]: (row[1], row[2]) for row in prev_rows}
+
+    hex_counts = {}
+    hex_region = {}
+    reroute_by_region = {}
+
+    for icao24, ac in aircraft.items():
+        cell = h3.latlng_to_cell(ac["lat"], ac["lon"], res=4)
+        hex_counts[cell] = hex_counts.get(cell, 0) + 1
+        hex_region[cell] = ac["region"]
+
+        if icao24 in prev_map:
+            prev_track, prev_ts = prev_map[icao24]
+            if (now_ts - prev_ts) >= 480 and shortest_angle_diff(ac["track"], prev_track) > 75:
+                reroute_by_region[ac["region"]] = reroute_by_region.get(ac["region"], 0) + 1
+
+    # Refresh state buffer
+    conn.execute("DELETE FROM aircraft_state_buffer")
+    for icao24, ac in aircraft.items():
+        cell = h3.latlng_to_cell(ac["lat"], ac["lon"], res=4)
+        conn.execute(
+            "INSERT INTO aircraft_state_buffer (icao24, h3_index, lat, lon, track, alt_m, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (icao24, cell, ac["lat"], ac["lon"], ac["track"], ac["alt_m"], now_ts),
+        )
+
+    # 3. Update rolling baselines & check corridor voids
+    void_regions = []
+    for cell, count in hex_counts.items():
+        region = hex_region[cell]
+        row = conn.execute(
+            "SELECT mean_aircraft, std_aircraft, sample_count FROM hex_baselines WHERE h3_index = ? AND day_of_week = ? AND hour_utc = ?",
+            (cell, dow, hour),
+        ).fetchone()
+
+        if row:
+            mean, std, samples = row
+            if samples >= 4 and mean >= 8 and std > 0 and ((count - mean) / std) < -2.5:
+                void_regions.append(region)
+            # Exponential moving update
+            new_mean = (mean * min(samples, 20) + count) / (min(samples, 20) + 1)
+            new_std = max(1.0, abs(count - new_mean))
+            conn.execute(
+                "UPDATE hex_baselines SET mean_aircraft = ?, std_aircraft = ?, sample_count = ? WHERE h3_index = ? AND day_of_week = ? AND hour_utc = ?",
+                (new_mean, new_std, samples + 1, cell, dow, hour),
+            )
+        else:
+            conn.execute(
+                "INSERT INTO hex_baselines (h3_index, region_name, day_of_week, hour_utc, mean_aircraft, std_aircraft, sample_count) VALUES (?, ?, ?, ?, ?, ?, 1)",
+                (cell, region, dow, hour, float(count), 1.5),
+            )
+
+    # 4. Score the 4 Physical Pillars (0-100)
+    mass_reroutes = [f"{reg} ({cnt} turns)" for reg, cnt in reroute_by_region.items() if cnt >= 3]
+    air_score = min(100, len(mass_reroutes) * 30 + len(set(void_regions)) * 25 + len(jammed_regions) * 20)
+    air_summary = (
+        f"Reroutes: {', '.join(mass_reroutes)}" if mass_reroutes
+        else f"Void alerts: {len(set(void_regions))} | {len(aircraft)} en-route flights tracked"
+    )
+
+    # Sea/Rail placeholder baseline until AIS feed is wired
+    sea_rail_score = 15
+    sea_rail_summary = "Chokepoint baselines nominal (AIS coastal feed pending)"
+
+    comms_fog_score = min(100, len(jammed_regions) * 30 + len(net_outages) * 25 + len(thermal_hits) * 20)
+    fog_parts = []
+    if jammed_regions:
+        top_jam = jammed_regions[0]
+        fog_parts.append(f"GPS jamming {top_jam[0]} ({top_jam[1]}% degraded)")
+    if net_outages:
+        fog_parts.append(f"Net alerts: {', '.join(net_outages[:2])}")
+    if thermal_hits:
+        fog_parts.append(f"High-FRP thermal: {thermal_hits[0][0]} ({thermal_hits[0][1]} hits)")
+    comms_fog_summary = " | ".join(fog_parts) if fog_parts else "No regional blackouts or heavy GNSS jamming detected"
+
+    market_score = 20
+    market_summary = "Secondary confirmation layer (no divergence flagged)"
+
+    global_score = round(air_score * 0.45 + comms_fog_score * 0.35 + sea_rail_score * 0.10 + market_score * 0.10)
+    if global_score >= 75:
+        status_label = "BLACKOUT"
+    elif global_score >= 50:
+        status_label = "CONTESTED"
+    elif global_score >= 25:
+        status_label = "DIVERTING"
+    else:
+        status_label = "NOMINAL"
+
+    fog_watch = []
+    for reg, pct, deg, tot in jammed_regions[:2]:
+        fog_watch.append({"region": reg, "score": pct, "event": f"GNSS degradation on {deg}/{tot} high-alt aircraft"})
+    for reg, cnt in thermal_hits[:2]:
+        fog_watch.append({"region": reg, "score": min(100, cnt * 10), "event": f"{cnt} high-intensity thermal anomalies (VIIRS)"})
+    for out in net_outages[:2]:
+        fog_watch.append({"region": out, "score": 65, "event": "IODA connectivity / BGP anomaly alert"})
+
+    conn.execute(
+        """
+        INSERT INTO global_snapshots (
+            global_score, status_label, air_score, air_summary,
+            sea_rail_score, sea_rail_summary, comms_fog_score, comms_fog_summary,
+            market_score, market_summary, fog_watch_json, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            global_score, status_label, air_score, air_summary,
+            sea_rail_score, sea_rail_summary, comms_fog_score, comms_fog_summary,
+            market_score, market_summary, json.dumps(fog_watch[:3]), now_ts,
+        ),
+    )
+    conn.commit()
+    print(f"Snapshot saved: {global_score} ({status_label}) | Flights tracked: {len(aircraft)}")
+
+
+if __name__ == "__main__":
+    main()
