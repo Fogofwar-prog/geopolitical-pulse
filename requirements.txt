@@ -1,0 +1,1 @@
+libsql, h3, requests
