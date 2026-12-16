@@ -8,8 +8,9 @@ from datetime import datetime, timezone
 import h3
 import libsql
 import requests
+import websocket
 
-# Key geopolitical airspace corridors & maritime chokepoints (name, lat, lon, radius_nm, bbox)
+# Key geopolitical airspace corridors & maritime chokepoints
 HOTSPOTS = [
     {"name": "Eastern Med / Levant", "lat": 34.5, "lon": 34.0, "dist": 250, "bbox": (31.0, 31.5, 37.5, 36.5)},
     {"name": "Strait of Hormuz", "lat": 26.5, "lon": 56.2, "dist": 250, "bbox": (23.5, 53.0, 29.5, 59.5)},
@@ -22,6 +23,11 @@ HOTSPOTS = [
 
 def shortest_angle_diff(a, b):
     return abs((a - b + 180) % 360 - 180)
+
+
+def point_in_bbox(lat, lon, bbox):
+    lamin, lomin, lamax, lomax = bbox
+    return lamin <= lat <= lamax and lomin <= lon <= lomax
 
 
 def get_opensky_token():
@@ -103,6 +109,81 @@ def fetch_adsblol_jamming():
     return jammed_regions
 
 
+def fetch_ais_maritime():
+    """Fetches coastal AIS ship positions from Open Waters (anonymous WS) + Digitraffic (Baltic REST)."""
+    vessels_by_region = {spot["name"]: {} for spot in HOTSPOTS}
+
+    # 1. Digitraffic Official Baltic Marine API (Keyless REST)
+    try:
+        r = requests.get(
+            "https://meri.digitraffic.fi/api/ais/v1/locations",
+            params={"latitude": 57.5, "longitude": 19.5, "radius": 250},
+            headers={"Digitraffic-User": "FogWatchMonitor/1.0"},
+            timeout=15,
+        )
+        if r.status_code == 200:
+            for feat in r.json().get("features") or []:
+                mmsi = str(feat.get("mmsi"))
+                props = feat.get("properties") or {}
+                sog = props.get("sog", 0.0)
+                nav_stat = props.get("navStat", 0)
+                vessels_by_region["Baltic / Kaliningrad"][mmsi] = {
+                    "sog": sog,
+                    "anchored": (sog is not None and sog < 1.0) or nav_stat == 1,
+                }
+    except Exception as e:
+        print(f"Digitraffic AIS warning: {e}")
+
+    # 2. Open Waters AIS Anonymous Live Stream (6-second collection burst across global chokepoints)
+    try:
+        ws = websocket.create_connection(
+            "wss://ais.openwaters.io/v1/stream",
+            header=["User-Agent: FogWatchMonitor/1.0 (https://github.com/Fogofwar-prog)"],
+            timeout=8,
+        )
+        # Subscribe to global position reports and filter to our 6 hotspot bounding boxes
+        ws.send(json.dumps({"type": "subscribe", "channels": ["positions"]}))
+        ws.settimeout(1.5)
+        deadline = time.time() + 6.0
+        while time.time() < deadline:
+            try:
+                raw = ws.recv()
+                msg = json.loads(raw)
+                lat = msg.get("lat") or msg.get("latitude")
+                lon = msg.get("lon") or msg.get("longitude")
+                mmsi = str(msg.get("mmsi") or "")
+                if lat is None or lon is None or not mmsi:
+                    continue
+                sog = msg.get("sog", 0.0)
+                nav_stat = msg.get("nav_stat") or msg.get("navStat") or 0
+                for spot in HOTSPOTS:
+                    if point_in_bbox(lat, lon, spot["bbox"]):
+                        vessels_by_region[spot["name"]][mmsi] = {
+                            "sog": sog,
+                            "anchored": (isinstance(sog, (int, float)) and sog < 1.0) or nav_stat == 1,
+                        }
+                        break
+            except websocket.WebSocketTimeoutException:
+                continue
+        ws.close()
+    except Exception as e:
+        print(f"Open Waters AIS warning: {e}")
+
+    # Evaluate chokepoint congestion / vessel holding ratios
+    total_vessels = 0
+    chokepoint_alerts = []
+    for region, v_map in vessels_by_region.items():
+        count = len(v_map)
+        total_vessels += count
+        if count >= 8:
+            anchored_cnt = sum(1 for v in v_map.values() if v["anchored"])
+            ratio = anchored_cnt / count
+            if ratio >= 0.45:
+                chokepoint_alerts.append((region, round(ratio * 100), anchored_cnt, count))
+
+    return total_vessels, chokepoint_alerts
+
+
 def fetch_ioda_outages(now_ts):
     alerts = []
     try:
@@ -163,6 +244,7 @@ def main():
 
     aircraft = fetch_opensky_states(token)
     jammed_regions = fetch_adsblol_jamming()
+    total_vessels, sea_alerts = fetch_ais_maritime()
     net_outages = fetch_ioda_outages(now_ts)
     thermal_hits = fetch_firms_hotspots()
 
@@ -209,7 +291,6 @@ def main():
             mean, std, samples = row
             if samples >= 4 and mean >= 8 and std > 0 and ((count - mean) / std) < -2.5:
                 void_regions.append(region)
-            # Exponential moving update
             new_mean = (mean * min(samples, 20) + count) / (min(samples, 20) + 1)
             new_std = max(1.0, abs(count - new_mean))
             conn.execute(
@@ -230,9 +311,18 @@ def main():
         else f"Void alerts: {len(set(void_regions))} | {len(aircraft)} en-route flights tracked"
     )
 
-    # Sea/Rail placeholder baseline until AIS feed is wired
-    sea_rail_score = 15
-    sea_rail_summary = "Chokepoint baselines nominal (AIS coastal feed pending)"
+    # Live Maritime AIS Score
+    if sea_alerts:
+        top_sea = sea_alerts[0]
+        sea_rail_score = min(100, 30 + len(sea_alerts) * 25)
+        sea_rail_summary = f"Holding/anchored spike: {top_sea[0]} ({top_sea[1]}% stationary) | {total_vessels} ships"
+    else:
+        sea_rail_score = 15 if total_vessels > 0 else 20
+        sea_rail_summary = (
+            f"Chokepoint flows normal ({total_vessels} coastal vessels tracked)"
+            if total_vessels > 0
+            else "AIS stream quiet (no coastal anomalies flagged)"
+        )
 
     comms_fog_score = min(100, len(jammed_regions) * 30 + len(net_outages) * 25 + len(thermal_hits) * 20)
     fog_parts = []
@@ -248,7 +338,7 @@ def main():
     market_score = 20
     market_summary = "Secondary confirmation layer (no divergence flagged)"
 
-    global_score = round(air_score * 0.45 + comms_fog_score * 0.35 + sea_rail_score * 0.10 + market_score * 0.10)
+    global_score = round(air_score * 0.40 + comms_fog_score * 0.30 + sea_rail_score * 0.20 + market_score * 0.10)
     if global_score >= 75:
         status_label = "BLACKOUT"
     elif global_score >= 50:
@@ -261,6 +351,8 @@ def main():
     fog_watch = []
     for reg, pct, deg, tot in jammed_regions[:2]:
         fog_watch.append({"region": reg, "score": pct, "event": f"GNSS degradation on {deg}/{tot} high-alt aircraft"})
+    for reg, pct, anc, tot in sea_alerts[:2]:
+        fog_watch.append({"region": reg, "score": pct, "event": f"{anc}/{tot} coastal vessels holding/anchored"})
     for reg, cnt in thermal_hits[:2]:
         fog_watch.append({"region": reg, "score": min(100, cnt * 10), "event": f"{cnt} high-intensity thermal anomalies (VIIRS)"})
     for out in net_outages[:2]:
@@ -281,7 +373,7 @@ def main():
         ),
     )
     conn.commit()
-    print(f"Snapshot saved: {global_score} ({status_label}) | Flights tracked: {len(aircraft)}")
+    print(f"Snapshot saved: {global_score} ({status_label}) | Flights: {len(aircraft)} | Ships: {total_vessels}")
 
 
 if __name__ == "__main__":
