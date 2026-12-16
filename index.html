@@ -1,0 +1,401 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="theme-color" content="#090b0f" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Fog Watch" />
+  <title>Fog Watch</title>
+  <link rel="manifest" href="./manifest.json" />
+  <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'%3E%3Crect width='64' height='64' rx='14' fill='%23090b0f'/%3E%3Ccircle cx='32' cy='32' r='20' fill='none' stroke='%23f59e0b' stroke-width='5'/%3E%3Ccircle cx='32' cy='32' r='4' fill='%23f8fafc'/%3E%3C/svg%3E" />
+  <style>
+    :root {
+      --bg: #090b0f;
+      --card: #11151d;
+      --border: #1e2533;
+      --text: #f1f5f9;
+      --muted: #8b98ae;
+      --accent: #10b981;
+      --accent-dim: rgba(16, 185, 129, 0.14);
+    }
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      -webkit-tap-highlight-color: transparent;
+    }
+    html, body {
+      height: 100dvh;
+      width: 100%;
+      overflow: hidden;
+      background: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", Roboto, sans-serif;
+    }
+    .app {
+      height: 100dvh;
+      max-width: 480px;
+      margin: 0 auto;
+      padding: calc(12px + env(safe-area-inset-top)) 14px calc(12px + env(safe-area-inset-bottom));
+      display: grid;
+      grid-template-rows: auto 1.15fr 1.35fr 1fr;
+      gap: 10px;
+    }
+    header {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      padding: 0 2px;
+    }
+    .brand {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 13px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+    }
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--accent);
+      box-shadow: 0 0 8px var(--accent);
+    }
+    .controls {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+    }
+    .updated {
+      font-size: 11px;
+      color: var(--muted);
+      font-variant-numeric: tabular-nums;
+    }
+    .icon-btn {
+      background: var(--card);
+      border: 1px solid var(--border);
+      color: var(--muted);
+      width: 28px;
+      height: 28px;
+      border-radius: 8px;
+      display: grid;
+      place-items: center;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .icon-btn:active { transform: scale(0.95); }
+
+    .card {
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 14px;
+      padding: 12px 14px;
+      display: flex;
+      flex-direction: column;
+      justify-content: space-between;
+      min-height: 0;
+    }
+
+    .hero {
+      position: relative;
+      overflow: hidden;
+    }
+    .hero-top {
+      display: flex;
+      align-items: flex-start;
+      justify-content: space-between;
+    }
+    .score-wrap {
+      display: flex;
+      align-items: baseline;
+      gap: 6px;
+    }
+    .score-num {
+      font-size: 52px;
+      font-weight: 800;
+      line-height: 0.95;
+      letter-spacing: -0.04em;
+      font-variant-numeric: tabular-nums;
+    }
+    .score-max {
+      font-size: 15px;
+      font-weight: 600;
+      color: var(--muted);
+    }
+    .badge {
+      padding: 5px 10px;
+      border-radius: 999px;
+      font-size: 11px;
+      font-weight: 800;
+      letter-spacing: 0.08em;
+      background: var(--accent-dim);
+      color: var(--accent);
+      border: 1px solid var(--accent);
+    }
+    .gauge-track {
+      width: 100%;
+      height: 8px;
+      background: #1b2230;
+      border-radius: 999px;
+      overflow: hidden;
+      margin: 8px 0 6px;
+    }
+    .gauge-fill {
+      height: 100%;
+      width: 0%;
+      background: var(--accent);
+      border-radius: 999px;
+      transition: width 0.5s ease, background-color 0.3s ease;
+    }
+    .spark-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 10px;
+    }
+    .spark-label {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+    }
+    svg#sparkline {
+      width: 120px;
+      height: 22px;
+      overflow: visible;
+    }
+
+    .signals {
+      justify-content: space-around;
+      gap: 8px;
+    }
+    .sig-item {
+      display: flex;
+      flex-direction: column;
+      gap: 3px;
+    }
+    .sig-head {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      font-size: 12px;
+      font-weight: 600;
+    }
+    .sig-val {
+      font-variant-numeric: tabular-nums;
+      font-weight: 700;
+    }
+    .sig-bar {
+      width: 100%;
+      height: 4px;
+      background: #1b2230;
+      border-radius: 999px;
+      overflow: hidden;
+    }
+    .sig-bar > div {
+      height: 100%;
+      width: 0%;
+      border-radius: 999px;
+      transition: width 0.4s ease;
+    }
+    .sig-desc {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+
+    .fog-header {
+      font-size: 11px;
+      font-weight: 700;
+      letter-spacing: 0.08em;
+      text-transform: uppercase;
+      color: var(--muted);
+      margin-bottom: 6px;
+    }
+    .fog-list {
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      gap: 7px;
+      flex: 1;
+      min-height: 0;
+    }
+    .fog-row {
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 8px;
+      background: #0c0f15;
+      border: 1px solid var(--border);
+      border-radius: 9px;
+      padding: 6px 10px;
+    }
+    .fog-info {
+      min-width: 0;
+      flex: 1;
+    }
+    .fog-reg {
+      font-size: 12px;
+      font-weight: 700;
+      color: var(--text);
+    }
+    .fog-evt {
+      font-size: 11px;
+      color: var(--muted);
+      white-space: nowrap;
+      overflow: hidden;
+      text-overflow: ellipsis;
+    }
+    .fog-pill {
+      font-size: 11px;
+      font-weight: 800;
+      padding: 2px 7px;
+      border-radius: 6px;
+      font-variant-numeric: tabular-nums;
+      background: #1b2230;
+    }
+    .empty-fog {
+      font-size: 12px;
+      color: var(--muted);
+      text-align: center;
+      padding: 10px 0;
+    }
+
+    .modal {
+      position: fixed;
+      inset: 0;
+      background: rgba(5, 7, 10, 0.88);
+      display: none;
+      place-items: center;
+      padding: 20px;
+      z-index: 50;
+    }
+    .modal.open { display: grid; }
+    .modal-box {
+      width: 100%;
+      max-width: 380px;
+      background: var(--card);
+      border: 1px solid var(--border);
+      border-radius: 16px;
+      padding: 18px;
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+    .modal-box h2 { font-size: 15px; }
+    .modal-box p { font-size: 12px; color: var(--muted); line-height: 1.4; }
+    .modal-box input {
+      width: 100%;
+      background: var(--bg);
+      border: 1px solid var(--border);
+      color: var(--text);
+      padding: 10px;
+      border-radius: 8px;
+      font-size: 12px;
+    }
+    .modal-actions {
+      display: flex;
+      justify-content: flex-end;
+      gap: 8px;
+    }
+    .btn {
+      padding: 8px 14px;
+      border-radius: 8px;
+      border: 1px solid var(--border);
+      background: #1b2230;
+      color: var(--text);
+      font-size: 12px;
+      font-weight: 600;
+      cursor: pointer;
+    }
+    .btn.primary {
+      background: #10b981;
+      color: #04130d;
+      border-color: #10b981;
+    }
+  </style>
+</head>
+<body>
+  <main class="app">
+    <header>
+      <div class="brand"><span class="pulse-dot" id="dot"></span>FOG WATCH</div>
+      <div class="controls">
+        <span class="updated" id="updated">Syncing...</span>
+        <button class="icon-btn" id="refreshBtn" title="Refresh">↻</button>
+        <button class="icon-btn" id="settingsBtn" title="Turso Credentials">⚙</button>
+      </div>
+    </header>
+
+    <!-- 1. Hero Tension Gauge -->
+    <section class="card hero">
+      <div class="hero-top">
+        <div class="score-wrap">
+          <span class="score-num" id="globalScore">--</span>
+          <span class="score-max">/ 100</span>
+        </div>
+        <span class="badge" id="statusBadge">LOADING</span>
+      </div>
+      <div class="gauge-track"><div class="gauge-fill" id="gaugeFill"></div></div>
+      <div class="spark-row">
+        <span class="spark-label" id="trendLabel">Recent telemetry trajectory</span>
+        <svg id="sparkline" viewBox="0 0 120 22"></svg>
+      </div>
+    </section>
+
+    <!-- 2. Four Physical Signal Pillars -->
+    <section class="card signals">
+      <div class="sig-item">
+        <div class="sig-head"><span>Air Corridors</span><span class="sig-val" id="airScore">--</span></div>
+        <div class="sig-bar"><div id="airBar"></div></div>
+        <div class="sig-desc" id="airDesc">Waiting for telemetry...</div>
+      </div>
+      <div class="sig-item">
+        <div class="sig-head"><span>Sea &amp; Rail</span><span class="sig-val" id="seaScore">--</span></div>
+        <div class="sig-bar"><div id="seaBar"></div></div>
+        <div class="sig-desc" id="seaDesc">Waiting for telemetry...</div>
+      </div>
+      <div class="sig-item">
+        <div class="sig-head"><span>Comms &amp; Fog</span><span class="sig-val" id="commsScore">--</span></div>
+        <div class="sig-bar"><div id="commsBar"></div></div>
+        <div class="sig-desc" id="commsDesc">Waiting for telemetry...</div>
+      </div>
+      <div class="sig-item">
+        <div class="sig-head"><span>Market Confirm</span><span class="sig-val" id="mktScore">--</span></div>
+        <div class="sig-bar"><div id="mktBar"></div></div>
+        <div class="sig-desc" id="mktDesc">Waiting for telemetry...</div>
+      </div>
+    </section>
+
+    <!-- 3. Top 3 Active Fog Watch Regions -->
+    <section class="card">
+      <div class="fog-header">Active Fog Watch</div>
+      <div class="fog-list" id="fogList">
+        <div class="empty-fog">Querying physical telemetry...</div>
+      </div>
+    </section>
+  </main>
+
+  <!-- Credentials Setup Modal -->
+  <div class="modal" id="configModal">
+    <div class="modal-box">
+      <h2>Connect Read-Only Turso DB</h2>
+      <p>Stored locally on this device only. Use a <strong>Read-Only</strong> Turso token.</p>
+      <input type="text" id="dbUrlInput" placeholder="libsql://fog-watch-yourorg.turso.io" />
+      <input type="password" id="dbTokenInput" placeholder="eyJhbGciOi..." />
+      <div class="modal-actions">
+        <button class="btn" id="closeModal">Cancel</button>
+        <button class="btn primary" id="saveConfig">Save &amp; Connect</button>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const DEFAULT_CONFIG = {
+      url: "libsql://fog-watch-fogofwar-prog.aws-eu-west-1.turso.io",
+      token: "eyJhbGciOiJFZERTQSIsInR5cCI6IkpXVCJ9.eyJhIjoicm8iLCJpYXQiOjE3OTc0MTk4MjYsImlkIjoiMDFhMjVjNmEt
