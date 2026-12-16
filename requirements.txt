@@ -1,3 +1,4 @@
 libsql>=0.1.5
 h3>=4.1.0
 requests>=2.32.0
+websocket-client>=1.8.0
